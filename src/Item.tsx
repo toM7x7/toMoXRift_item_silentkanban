@@ -34,7 +34,7 @@ const EVAL_INTERVAL = 0.3
 
 const MODE_DEFS: Array<{ key: Mode; label: string; color: string; text: string }> = [
   { key: 'off', label: '切', color: '#9aa3ad', text: '沈黙ゾーンを切る' },
-  { key: 'a', label: 'A', color: '#ff7a2e', text: 'A: 中の声を外に届かなくする' },
+  { key: 'a', label: 'A', color: '#ff7a2e', text: 'A: 中の声を外に届かなくする（中同士はOK）' },
   { key: 'b', label: 'B', color: '#4fd8ff', text: 'B: 中では外の声を聞こえなくする' },
   { key: 'ab', label: 'AB', color: '#c58bff', text: 'AB: 内と外を完全に遮断する' },
 ]
@@ -349,7 +349,8 @@ export const Item: React.FC<ItemProps> = ({ position = [0, 0, 0], scale = 1 }) =
       mutedRef.current.clear()
     }
 
-    if (!localKnown && (mode === 'b' || mode === 'ab')) {
+    if (!localKnown) {
+      // 自位置不明では全モードでミュートしない（fail-open）
       clearAllMuted()
       return
     }
@@ -376,8 +377,12 @@ export const Item: React.FC<ItemProps> = ({ position = [0, 0, 0], scale = 1 }) =
         remoteInside = false
       }
 
+      // A: 中の声は外に届かないが、中同士は聞こえる（内緒話バブル）。
+      //    外にいる聞き手だけが、中の話者をミュートする。
+      // B: 中では外の声が聞こえないが、中同士は聞こえる（繭）。
+      // AB: 内と外を完全遮断（= A or B）。内同士・外同士は聞こえる。
       let shouldMute = false
-      if (mode === 'a') shouldMute = remoteInside
+      if (mode === 'a') shouldMute = remoteInside && !localInside
       else if (mode === 'b') shouldMute = localInside && !remoteInside
       else shouldMute = localInside !== remoteInside
 
