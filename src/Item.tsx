@@ -16,7 +16,7 @@ export interface ItemProps {
   scale?: number
 }
 
-type Mode = 'off' | 'a' | 'b' | 'ab'
+type Mode = 'off' | 'a' | 'b' | 'ab' | 'c'
 
 interface SharedSettings {
   mode: Mode
@@ -37,10 +37,11 @@ const MODE_DEFS: Array<{ key: Mode; label: string; color: string; text: string }
   { key: 'a', label: 'A', color: '#ff7a2e', text: 'A: 中の声を外に届かなくする（中同士はOK）' },
   { key: 'b', label: 'B', color: '#4fd8ff', text: 'B: 中では外の声を聞こえなくする' },
   { key: 'ab', label: 'AB', color: '#c58bff', text: 'AB: 内と外を完全に遮断する' },
+  { key: 'c', label: 'C', color: '#ff5147', text: 'C: 中は完全集中（中の声は誰にも届かない）' },
 ]
 
 /** 扇風機のポチボタン風: 横一列の大きな丸ボタン */
-const MODE_X = [-0.45, -0.15, 0.15, 0.45]
+const MODE_X = [-0.48, -0.24, 0, 0.24, 0.48]
 const MODE_Y = 1.62
 const BTN_R = 0.11
 
@@ -68,19 +69,19 @@ const ICON_OFF: string[] = [
   '................',
 ]
 
-/** A: 人（左）→ 外向きの声に赤バツ（中の声は外に届かない） */
+/** A: 人（左）→ 白い矢印の先に赤バツ（中の声は外に届かない） */
 const ICON_A: string[] = [
   '................',
   '................',
   '................',
   '................',
   '.WW.............',
-  '.WW.......R...R.',
-  '.WW........RWR..',
-  'WWWW.WWWWWWWRW..',
-  '.WW..WWWWWWRWR..',
-  '.WW.......RWW.R.',
-  '.WW.......R...R.',
+  '.WW........R...R',
+  '.WW........WR.R.',
+  'WWWW.WWWWWWWWR..',
+  '.WW..WWWWWWWRWR.',
+  '.WW........RW..R',
+  '.WW........R...R',
   '.WW.............',
   '................',
   '................',
@@ -111,11 +112,32 @@ const ICON_AB: string[] = [
   '................',
 ]
 
+/** C: 人に大きな赤バツ（中の声は誰にも届かない・完全集中） */
+const ICON_C: string[] = [
+  '................',
+  '................',
+  '................',
+  '...R........R...',
+  '....R..WW...R...',
+  '.....R.WW..R....',
+  '......RWWR......',
+  '......WRRW......',
+  '.......RR.......',
+  '......RWWR......',
+  '.....R.WW..R....',
+  '....R..WW...R...',
+  '...R........R...',
+  '................',
+  '................',
+  '................',
+]
+
 const ICON_MAPS: Record<Mode, string[]> = {
   off: ICON_OFF,
   a: ICON_A,
   b: ICON_B,
   ab: ICON_AB,
+  c: ICON_C,
 }
 
 const iconCache = new Map<string, Texture>()
@@ -381,9 +403,11 @@ export const Item: React.FC<ItemProps> = ({ position = [0, 0, 0], scale = 1 }) =
       //    外にいる聞き手だけが、中の話者をミュートする。
       // B: 中では外の声が聞こえないが、中同士は聞こえる（繭）。
       // AB: 内と外を完全遮断（= A or B）。内同士・外同士は聞こえる。
+      // C: 中の声は誰にも届かない（完全集中・もくもく会用）。外同士は聞こえる。
       let shouldMute = false
       if (mode === 'a') shouldMute = remoteInside && !localInside
       else if (mode === 'b') shouldMute = localInside && !remoteInside
+      else if (mode === 'c') shouldMute = remoteInside
       else shouldMute = localInside !== remoteInside
 
       const isMuted = mutedRef.current.has(u.id)
@@ -423,6 +447,7 @@ export const Item: React.FC<ItemProps> = ({ position = [0, 0, 0], scale = 1 }) =
         a: getDotIcon('a', '#ffffff'),
         b: getDotIcon('b', '#ffffff'),
         ab: getDotIcon('ab', '#ffffff'),
+        c: getDotIcon('c', '#ffffff'),
       }) as Record<Mode, Texture>,
     [],
   )
@@ -524,9 +549,9 @@ export const Item: React.FC<ItemProps> = ({ position = [0, 0, 0], scale = 1 }) =
                   <meshBasicMaterial color="#ffffff" transparent opacity={0.9} />
                 </mesh>
               )}
-              {/* 大きめ不可視ヒット領域 */}
+              {/* 大きめ不可視ヒット領域（隣ボタンと被らない幅に） */}
               <mesh onClick={handleClickMode(m.key)} onPointerOver={handleOver} onPointerOut={handleOut}>
-                <boxGeometry args={[0.26, 0.26, 0.2]} />
+                <boxGeometry args={[0.22, 0.28, 0.2]} />
                 <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
               </mesh>
             </group>
