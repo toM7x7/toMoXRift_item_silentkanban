@@ -1,0 +1,9 @@
+{
+  "item": {
+    "distDir": "./dist",
+    "buildCommand": "npm run build",
+    "title": "沈黙の立て看板 (試作)",
+    "description": "大きなボタンで切替える声の沈黙ゾーン。A=中の声が外に届かない、B=中では外が聞こえない、AB=完全遮断。+-で範囲調整。全員に同期。",
+    "thumbnailPath": "thumbnail.png"
+  }
+}
