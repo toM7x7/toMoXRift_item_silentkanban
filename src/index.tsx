@@ -5,6 +5,6 @@ export type { ItemProps } from './Item'
 export const config = {
   defaultScale: 1,
   alignToSurface: false,
-  // 看板ごとに別のゾーンを作れるので、何台でも置ける
-  singlePlace: false,
+  // 1 部屋に何台も置けないようにする（v1 と同じく 1 台だけ）
+  singlePlace: true,
 }
