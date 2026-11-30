@@ -1,88 +1,30 @@
-import react from '@vitejs/plugin-react'
-import path from 'path'
 import { defineConfig } from 'vite'
-import dts from 'vite-plugin-dts'
+import react from '@vitejs/plugin-react'
 import federation from '@originjs/vite-plugin-federation'
 
-export default defineConfig({
+// 共有モジュールは必ずホストの実体を使う。item モードでは同梱しない（import:false）ので、
+// ホストの版が変わっても配信されない共有チャンクへ落ちることがない（santa-bag・portal-dice と同じ）。
+const shared = ['react', 'react-dom', 'react/jsx-runtime', 'three', '@react-three/fiber', '@react-three/drei', '@react-three/rapier', '@xrift/world-components']
+
+export default defineConfig(({ mode }) => ({
+  base: './',
   plugins: [
     react(),
-    dts({
-      insertTypesEntry: true,
-    }),
     federation({
       name: 'xrift_silence_kanban',
       filename: 'remoteEntry.js',
-      exposes: {
-        './Item': './src/index.tsx',
-      },
-      // shared は必ずホストが提供する実体を使う。
-      // requiredVersion に狭い範囲を書くと、ホストが更新された時点で
-      // アイテム同梱の __federation_shared_*.js へフォールバックするが、
-      // その共有チャンクは配信されないためアイテムごと読み込めなくなる。
-      // strictVersion は生成される実行時コードから参照されないので効かない。
-      shared: {
-        react: {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        'react-dom': {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        'react-dom/client': {
-          singleton: true,
-        },
-        'react/jsx-runtime': {
-          singleton: true,
-        },
-        three: {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        'three/addons/loaders/DRACOLoader.js': {
-          singleton: true,
-          version: '0.0.0',
-        },
-        '@react-three/fiber': {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        '@react-three/rapier': {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        '@react-three/drei': {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        '@react-three/uikit': {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        '@pmndrs/uikit': {
-          singleton: true,
-          requiredVersion: '*',
-        },
-        '@xrift/world-components': {
-          singleton: true,
-          requiredVersion: '*',
-        },
-      },
+      exposes: { './Item': './src/index.tsx' },
+      shared: Object.fromEntries(shared.map((name) => [name, { requiredVersion: '*', ...(mode === 'item' ? { import: false, generate: false } : {}) }])),
     }),
   ],
+  resolve: { dedupe: shared },
+  server: { host: '127.0.0.1', port: 5346, strictPort: true },
   build: {
     target: 'esnext',
     minify: false,
-    cssCodeSplit: false,
     assetsDir: '',
+    // 本番ビルドは開発ページ（index.html → dev.tsx）を含めない
+    ...(mode === 'item' ? { rollupOptions: { input: './src/item-entry.ts' } } : {}),
   },
-  resolve: {
-    alias: {
-      '~': path.resolve(__dirname, './src'),
-    },
-  },
-  define: {
-    global: 'globalThis',
-  },
-})
+  define: { global: 'globalThis' },
+}))

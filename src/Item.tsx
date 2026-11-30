@@ -1,211 +1,65 @@
-import { useCallback, useContext, useEffect, useMemo, useRef } from 'react'
+/**
+ * 沈黙の立て看板 v2。設計は design/blueprint-v2.md、寸法は design/layout.json、言葉は design/words.json。
+ *
+ * - 置いた場所を中心に、半径の内と外でボイスチャットを止めるゾーンを作る
+ * - 看板ごとに別のゾーン（設定は置き場所ごとに同期）。止める判定は zones.ts のまとめ役が 1 か所で行う
+ * - 本体のチャットの読み上げも声と同じ上書きで止まるので、看板で筆談して読み上げる手段を用意する
+ */
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { useFrame, type ThreeEvent } from '@react-three/fiber'
-import { CanvasTexture, NearestFilter, SRGBColorSpace, Vector3 } from 'three'
-import type { Texture } from 'three'
+import { useFrame, useLoader } from '@react-three/fiber'
+import {
+  AdditiveBlending,
+  BackSide,
+  Color,
+  DoubleSide,
+  FrontSide,
+  PlaneGeometry,
+  ShaderMaterial,
+  TextureLoader,
+  Vector3,
+  type Group,
+  type Mesh,
+  type MeshBasicMaterial,
+  type Texture,
+} from 'three'
 import {
   Interactable,
-  XRiftContext,
+  TextInput,
+  useInstanceEvent,
   useInstanceState,
+  useItem,
+  usePlacementState,
   useUsers,
   useVoiceVolumeOverride,
+  useXRift,
 } from '@xrift/world-components'
+import { BASE, COLORS, CONSOLE, LIGHT_BOX, POLE, TALK, WORDS, ZONE, fill } from './data'
+import { MODES, cleanTalk, inside as insideZone, stepRadius, talkVolume, type Mode } from './rules'
+import { ICON_CELLS, LightBoxFace, SmallFace, drawConsolePrint, loadFont } from './text'
+import { dropZone, evaluate, isLeader, mutedCount, putZone } from './zones'
+import { holdSpeech, speak } from './speech'
 
 export interface ItemProps {
   position?: [number, number, number]
   scale?: number
 }
 
-type Mode = 'off' | 'a' | 'b' | 'ab' | 'c'
-
-interface SharedSettings {
+interface Shared {
   mode: Mode
   radius: number
+  locked: boolean
 }
 
-const SHARED_ID = 'silence-kanban-v1'
-const INITIAL: SharedSettings = { mode: 'b', radius: 4 }
-
-const RADIUS_MIN = 1
-const RADIUS_MAX = 10
-const RADIUS_STEP = 0.5
-/** ミュート判定の間隔（秒）。毎フレームだと位置取得が重いので間引く */
+const INITIAL: Shared = { mode: 'b', radius: ZONE.defaultRadius, locked: false }
+/** ミュート判定の間隔（秒） */
 const EVAL_INTERVAL = 0.3
+const DEG = Math.PI / 180
 
-const MODE_DEFS: Array<{ key: Mode; label: string; color: string; text: string }> = [
-  { key: 'off', label: '切', color: '#9aa3ad', text: '沈黙ゾーンを切る' },
-  { key: 'a', label: 'A', color: '#ff7a2e', text: 'A: 中の声を外に届かなくする（中同士はOK）' },
-  { key: 'b', label: 'B', color: '#4fd8ff', text: 'B: 中では外の声を聞こえなくする' },
-  { key: 'ab', label: 'AB', color: '#c58bff', text: 'AB: 内と外を完全に遮断する' },
-  { key: 'c', label: 'C', color: '#ff5147', text: 'C: 中は完全集中（中の声は誰にも届かない）' },
-]
-
-/** 扇風機のポチボタン風: 横一列の大きな丸ボタン */
-const MODE_X = [-0.48, -0.24, 0, 0.24, 0.48]
-const MODE_Y = 1.62
-const BTN_R = 0.11
-
-/* ---------- ドット絵ピクトグラム（16x16・コード生成テクスチャ） ----------
- * 矢印=声の向き、赤バツ=遮断、人のドット=ゾーン内の人。
- * 外部アセット不要・日本語フォント不要でボタン面に直接貼れる。
- *  W=主色（白 or 切だけ濃灰） R=赤バツ .=透明
- */
-const ICON_OFF: string[] = [
-  '................',
-  '................',
-  '................',
-  '................',
-  '................',
-  '................',
-  '.WW..........WW.',
-  'WWWWWWWWWWWWWWWW',
-  'WWWWWWWWWWWWWWWW',
-  '.WW..........WW.',
-  '................',
-  '................',
-  '................',
-  '................',
-  '................',
-  '................',
-]
-
-/** A: 人（左）→ 白い矢印の先に赤バツ（中の声は外に届かない） */
-const ICON_A: string[] = [
-  '................',
-  '................',
-  '................',
-  '................',
-  '.WW.............',
-  '.WW........R...R',
-  '.WW........WR.R.',
-  'WWWW.WWWWWWWWR..',
-  '.WW..WWWWWWWRWR.',
-  '.WW........RW..R',
-  '.WW........R...R',
-  '.WW.............',
-  '................',
-  '................',
-  '................',
-  '................',
-]
-
-/** B: Aの左右反転（外からの声に赤バツ・中の人は右） */
-const ICON_B: string[] = ICON_A.map((row) => [...row].reverse().join(''))
-
-/** AB: 人（中央）の両側に赤バツ（完全遮断） */
-const ICON_AB: string[] = [
-  '................',
-  '................',
-  '................',
-  '................',
-  '.......WW.......',
-  '.......WW.......',
-  'R...R..WW..R...R',
-  '.R.R..WWWW..R.R.',
-  '..R....WW....R..',
-  '.R.R...WW...R.R.',
-  'R...R..WW..R...R',
-  '.......WW.......',
-  '................',
-  '................',
-  '................',
-  '................',
-]
-
-/** C: 人に大きな赤バツ（中の声は誰にも届かない・完全集中） */
-const ICON_C: string[] = [
-  '................',
-  '................',
-  '................',
-  '...R........R...',
-  '....R..WW...R...',
-  '.....R.WW..R....',
-  '......RWWR......',
-  '......WRRW......',
-  '.......RR.......',
-  '......RWWR......',
-  '.....R.WW..R....',
-  '....R..WW...R...',
-  '...R........R...',
-  '................',
-  '................',
-  '................',
-]
-
-const ICON_MAPS: Record<Mode, string[]> = {
-  off: ICON_OFF,
-  a: ICON_A,
-  b: ICON_B,
-  ab: ICON_AB,
-  c: ICON_C,
-}
-
-const iconCache = new Map<string, Texture>()
-
-/** ドット絵マップからNearestFilterのカクカクテクスチャを作る（キャッシュ付き） */
-function getDotIcon(mode: Mode, main: string): Texture {
-  const key = `${mode}:${main}`
-  const hit = iconCache.get(key)
-  if (hit) return hit
-  const N = 16
-  const canvas = document.createElement('canvas')
-  canvas.width = N
-  canvas.height = N
-  const ctx = canvas.getContext('2d')
-  if (!ctx) throw new Error('2d context unavailable')
-  const rows = ICON_MAPS[mode]
-  for (let y = 0; y < N; y++) {
-    const row = rows[y] ?? ''
-    for (let x = 0; x < N; x++) {
-      const c = row[x]
-      if (c === 'W') {
-        ctx.fillStyle = main
-        ctx.fillRect(x, y, 1, 1)
-      } else if (c === 'R') {
-        ctx.fillStyle = '#ff453a'
-        ctx.fillRect(x, y, 1, 1)
-      }
-    }
-  }
-  const tex = new CanvasTexture(canvas)
-  tex.magFilter = NearestFilter
-  tex.minFilter = NearestFilter
-  tex.generateMipmaps = false
-  tex.colorSpace = SRGBColorSpace
-  iconCache.set(key, tex)
-  return tex
-}
-
-/**
- * XRiftProvider の外（`npm run dev` の素の Canvas など）では
- * Interactable 内部の useXRift が throw するため、素の group にフォールバックする。
- */
-function SafeInteractable({
-  id,
-  interactionText,
-  onInteract,
-  children,
-}: {
-  id: string
-  interactionText?: string
-  onInteract: (id: string) => void
-  children: ReactNode
-}) {
-  const ctx = useContext(XRiftContext)
-  if (!ctx) return <group>{children}</group>
-  return (
-    <Interactable id={id} interactionText={interactionText} onInteract={onInteract}>
-      {children}
-    </Interactable>
-  )
-}
-
-/** ポチッという短いクリック音（ローカルのみ・失敗しても無視） */
+/** ポチッという短いクリック音（押した本人だけ・失敗しても無視） */
 function playPochi() {
   try {
-    const AC =
-      window.AudioContext ??
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     if (!AC) return
     const ctx = new AC()
     const t0 = ctx.currentTime
@@ -214,409 +68,572 @@ function playPochi() {
     osc.type = 'square'
     osc.frequency.setValueAtTime(1800, t0)
     osc.frequency.exponentialRampToValueAtTime(900, t0 + 0.05)
-    g.gain.setValueAtTime(0.06, t0)
+    g.gain.setValueAtTime(0.05, t0)
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.07)
     osc.connect(g).connect(ctx.destination)
     osc.start(t0)
     osc.stop(t0 + 0.1)
     window.setTimeout(() => void ctx.close().catch(() => {}), 300)
   } catch {
-    // 音が出せなくても操作は継続
+    // 音が出せなくても操作は続ける
   }
 }
 
-function notifyState(s: SharedSettings) {
-  try {
-    window.dispatchEvent(new CustomEvent('silence-kanban:state', { detail: s }))
-  } catch {
-    // dev確認用通知の失敗は無視
-  }
+/** 絵のまとめ（4x2）の 1 コマだけを貼る板 */
+function iconGeometry(key: string, size: number): PlaneGeometry {
+  const g = new PlaneGeometry(size, size)
+  const i = ICON_CELLS[key] ?? 0
+  const u0 = (i % 4) / 4
+  const v0 = 1 - (Math.floor(i / 4) + 1) / 2
+  const uv = g.attributes.uv!
+  for (let k = 0; k < uv.count; k++) uv.setXY(k, u0 + uv.getX(k) * 0.25, v0 + uv.getY(k) * 0.5)
+  uv.needsUpdate = true
+  return g
 }
 
-export const Item: React.FC<ItemProps> = ({ position = [0, 0, 0], scale = 1 }) => {
-  const rootRef = useRef<import('three').Group>(null)
-  const sphereRef = useRef<import('three').Mesh>(null)
-  const ringRef = useRef<import('three').Mesh>(null)
-  const lampRef = useRef<import('three').Mesh>(null)
+/** 範囲の端から立ち上がる光（下が濃く上へ消える） */
+function makeWallMaterial() {
+  return new ShaderMaterial({
+    uniforms: { uColor: { value: new Color('#3fc8ff') }, uOpacity: { value: 0.5 } },
+    vertexShader: 'varying float vY; void main(){ vY = uv.y; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+    fragmentShader:
+      'uniform vec3 uColor; uniform float uOpacity; varying float vY; void main(){ gl_FragColor = vec4(uColor, uOpacity * pow(1.0 - vY, 1.6)); }',
+    transparent: true,
+    depthWrite: false,
+    side: DoubleSide,
+    blending: AdditiveBlending,
+  })
+}
 
-  const [shared, setShared] = useInstanceState<SharedSettings>(SHARED_ID, INITIAL)
-  const { remoteUsers, getMovement, getLocalMovement } = useUsers()
+/** 縁だけ光る半球（正面から見ると透け、縁ほど濃い） */
+function makeDomeMaterial(side: typeof FrontSide | typeof BackSide) {
+  return new ShaderMaterial({
+    uniforms: { uColor: { value: new Color('#3fc8ff') }, uOpacity: { value: 0.35 } },
+    vertexShader:
+      'varying vec3 vN; varying vec3 vV; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
+    fragmentShader:
+      'uniform vec3 uColor; uniform float uOpacity; varying vec3 vN; varying vec3 vV; void main(){ float f = 1.0 - abs(dot(vN, vV)); gl_FragColor = vec4(uColor, uOpacity * (0.06 + pow(f, 3.0))); }',
+    transparent: true,
+    depthWrite: false,
+    side,
+    blending: AdditiveBlending,
+  })
+}
+
+export const Item: React.FC<ItemProps> = (props) => (
+  <Suspense fallback={null}>
+    <Sign {...props} />
+  </Suspense>
+)
+
+function Sign({ position = [0, 0, 0], scale = 1 }: ItemProps) {
+  const { baseUrl } = useXRift()
+  const { id, placedBy } = useItem()
+  const placement = usePlacementState()
+  const preview = placement.mode === 'preview'
+  const [shared, setShared] = useInstanceState<Shared>(`silence-kanban-v2:${id}`, INITIAL)
+  const { localUser, remoteUsers, getMovement, getLocalMovement } = useUsers()
   const voice = useVoiceVolumeOverride()
 
-  /** 自分がミュートした userId の集合（後始末用・ワールド設定と喧嘩させない） */
-  const mutedRef = useRef<Set<string>>(new Set())
-  const evalTimer = useRef(0)
-  const centerW = useRef(new Vector3())
-
-  const setMode = useCallback(
-    (mode: Mode) => {
-      playPochi()
-      setShared((prev) => {
-        if (prev.mode === mode) return prev
-        const next = { ...prev, mode }
-        notifyState(next)
-        return next
-      })
-    },
-    [setShared],
-  )
-
-  const changeRadius = useCallback(
-    (delta: number) => {
-      playPochi()
-      setShared((prev) => {
-        const next = {
-          ...prev,
-          radius: Math.min(RADIUS_MAX, Math.max(RADIUS_MIN, prev.radius + delta)),
-        }
-        notifyState(next)
-        return next
-      })
-    },
-    [setShared],
-  )
-
-  const handleClickMode = useCallback(
-    (key: Mode) => (e: ThreeEvent<MouseEvent>) => {
-      e.stopPropagation()
-      setMode(key)
-    },
-    [setMode],
-  )
-  const handleClickRadius = useCallback(
-    (delta: number) => (e: ThreeEvent<MouseEvent>) => {
-      e.stopPropagation()
-      changeRadius(delta)
-    },
-    [changeRadius],
-  )
-  const handleOver = useCallback((e: ThreeEvent<MouseEvent>) => {
-    e.stopPropagation()
-    document.body.style.cursor = 'pointer'
-  }, [])
-  const handleOut = useCallback(() => {
-    document.body.style.cursor = 'auto'
-  }, [])
-
-  // アンマウント時は自分が掛けたミュートだけ外す（clearAll は他設定を消すので使わない）
+  const atlasTex = useLoader(TextureLoader, `${baseUrl}sk-icons.png`) as Texture
+  const atlas = (atlasTex.image ?? null) as CanvasImageSource | null
+  const [fontReady, setFontReady] = useState(false)
   useEffect(() => {
-    const muted = mutedRef.current
+    let off = false
+    void loadFont(`${baseUrl}sk-font.woff2`).then(() => !off && setFontReady(true))
     return () => {
-      for (const id of muted) {
-        try {
-          voice.clearOverride(id)
-        } catch {
-          // 無視
-        }
-      }
-      muted.clear()
+      off = true
+    }
+  }, [baseUrl])
+
+  const mode: Mode = MODES.includes(shared.mode) ? shared.mode : 'off'
+  const radius = shared.radius
+  const col = COLORS[mode]
+  const isOwner = placedBy?.isLocalUser === true
+  /** 鍵：置いた人が分からないときは常に開いている */
+  const locked = shared.locked && placedBy != null
+  const canOperate = !preview && (!locked || isOwner)
+
+  // ------------------------------------------------------------ 位置と判定
+  const rootRef = useRef<Group>(null)
+  const center = useRef(new Vector3())
+  const evalTimer = useRef(0)
+  const [localInside, setLocalInside] = useState<boolean | null>(null)
+  const [mutingNow, setMutingNow] = useState(0)
+  const zoneKey = id
+
+  useEffect(() => {
+    const release = holdSpeech()
+    return () => {
+      release()
+      dropZone(zoneKey, voice)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [zoneKey])
 
-  useFrame((state, rawDelta) => {
-    const delta = Math.min(rawDelta, 0.05)
+  const posOf = useCallback((m: { position?: { x: number; z: number } } | null | undefined) => (m?.position ? { x: m.position.x, z: m.position.z } : null), [])
+
+  useFrame((_, rawDelta) => {
     const root = rootRef.current
     if (!root) return
-
-    // 範囲球のパルス（見た目・毎フレーム）
-    const t = state.clock.elapsedTime
-    if (sphereRef.current) {
-      const mat = sphereRef.current.material as import('three').MeshBasicMaterial
-      if (mat) mat.opacity = shared.mode === 'off' ? 0.04 : 0.1 + Math.sin(t * 2) * 0.03
-    }
-    // 誰かをミュート中はランプ点滅（作動中が目で分かる診断用）
-    if (lampRef.current) {
-      const mat = lampRef.current.material as import('three').MeshStandardMaterial
-      if (mat) {
-        const base = shared.mode === 'off' ? 0.4 : 2.2
-        mat.emissiveIntensity =
-          mutedRef.current.size > 0 ? 1.4 + Math.sin(t * 8) * 1.2 : base
-      }
-    }
-
-    // ミュート判定は間引き
-    evalTimer.current += delta
+    evalTimer.current += Math.min(rawDelta, 0.1)
     if (evalTimer.current < EVAL_INTERVAL) return
     evalTimer.current = 0
+    root.getWorldPosition(center.current)
+    const zone = { x: center.current.x, z: center.current.z, radius, mode, live: !preview }
+    putZone(zoneKey, zone)
 
-    root.getWorldPosition(centerW.current)
-    const mode = shared.mode
-    const radius = shared.radius
-
-    // 自位置が取れないときはミュートしない（fail-open：沈黙側に倒さない）。
-    // 位置不明のまま前回のミュートを残すと「エリア関係なく聞こえない」になる。
-    let localInside = false
-    let localKnown = false
+    let local: { x: number; z: number } | null = null
     try {
-      const local = getLocalMovement()
-      if (local?.position) {
-        localKnown = true
-        const dx = local.position.x - centerW.current.x
-        const dz = local.position.z - centerW.current.z
-        localInside = dx * dx + dz * dz < radius * radius
-      }
+      local = posOf(getLocalMovement())
     } catch {
-      localKnown = false
+      local = null
     }
+    const inNow = local ? insideZone(zone, local.x, local.z) : null
+    if (inNow !== localInside) setLocalInside(inNow)
 
-    const clearAllMuted = () => {
-      for (const id of mutedRef.current) {
+    if (isLeader(zoneKey)) {
+      const remotes = remoteUsers.map((u) => {
+        let pos: { x: number; z: number } | null = null
         try {
-          voice.clearOverride(id)
+          pos = posOf(getMovement(u.id))
         } catch {
-          // 無視
+          pos = null
         }
-      }
-      mutedRef.current.clear()
+        return { id: u.id, pos }
+      })
+      evaluate(voice, local, remotes)
     }
-
-    if (!localKnown) {
-      // 自位置不明では全モードでミュートしない（fail-open）
-      clearAllMuted()
-      return
-    }
-
-    if (mode === 'off') {
-      // OFF なら全解除
-      clearAllMuted()
-      return
-    }
-
-    const alive = new Set<string>()
-    for (const u of remoteUsers) {
-      alive.add(u.id)
-      // 相手位置が取れないときは範囲外扱い（残ミュートを外す）
-      let remoteInside = false
-      try {
-        const m = getMovement(u.id)
-        if (m?.position) {
-          const dx = m.position.x - centerW.current.x
-          const dz = m.position.z - centerW.current.z
-          remoteInside = dx * dx + dz * dz < radius * radius
-        }
-      } catch {
-        remoteInside = false
-      }
-
-      // A: 中の声は外に届かないが、中同士は聞こえる（内緒話バブル）。
-      //    外にいる聞き手だけが、中の話者をミュートする。
-      // B: 中では外の声が聞こえないが、中同士は聞こえる（繭）。
-      // AB: 内と外を完全遮断（= A or B）。内同士・外同士は聞こえる。
-      // C: 中の声は誰にも届かない（完全集中・もくもく会用）。外同士は聞こえる。
-      let shouldMute = false
-      if (mode === 'a') shouldMute = remoteInside && !localInside
-      else if (mode === 'b') shouldMute = localInside && !remoteInside
-      else if (mode === 'c') shouldMute = remoteInside
-      else shouldMute = localInside !== remoteInside
-
-      const isMuted = mutedRef.current.has(u.id)
-      try {
-        if (shouldMute && !isMuted) {
-          voice.setOverride(u.id, 0)
-          mutedRef.current.add(u.id)
-        } else if (!shouldMute && isMuted) {
-          voice.clearOverride(u.id)
-          mutedRef.current.delete(u.id)
-        }
-      } catch {
-        // no-op 実装などでは何も起きない
-      }
-    }
-    // 退出したユーザーの後始末
-    for (const id of Array.from(mutedRef.current)) {
-      if (!alive.has(id)) {
-        try {
-          voice.clearOverride(id)
-        } catch {
-          // 無視
-        }
-        mutedRef.current.delete(id)
+    const n = mutedCount()
+    if (n !== mutingNow) setMutingNow(n)
+    if (import.meta.env.DEV) {
+      ;(window as unknown as { __skDebug?: object }).__skDebug = {
+        state: () => ({ id, mode, radius, locked, localInside: inNow, muted: mutedCount(), leader: isLeader(zoneKey), preview }),
       }
     }
   })
 
-  const activeColor = MODE_DEFS.find((m) => m.key === shared.mode)?.color ?? '#9aa3ad'
-  const lampY = 2.28
-
-  /** ボタン面のドット絵テクスチャ（白＋赤バツ・無発光で常にクッキリ） */
-  const icons = useMemo(
-    () =>
-      ({
-        off: getDotIcon('off', '#ffffff'),
-        a: getDotIcon('a', '#ffffff'),
-        b: getDotIcon('b', '#ffffff'),
-        ab: getDotIcon('ab', '#ffffff'),
-        c: getDotIcon('c', '#ffffff'),
-      }) as Record<Mode, Texture>,
-    [],
+  // ------------------------------------------------------------ 操作
+  const setMode = useCallback(
+    (m: Mode) => {
+      if (!canOperate) return
+      playPochi()
+      setShared((prev) => (prev.mode === m ? prev : { ...prev, mode: m }))
+    },
+    [canOperate, setShared],
   )
+  const changeRadius = useCallback(
+    (dir: 1 | -1) => {
+      if (!canOperate) return
+      playPochi()
+      setShared((prev) => ({ ...prev, radius: stepRadius(ZONE.radiusSteps, prev.radius, dir) }))
+    },
+    [canOperate, setShared],
+  )
+  const toggleLock = useCallback(() => {
+    if (!isOwner || preview) return
+    playPochi()
+    setShared((prev) => ({ ...prev, locked: !prev.locked }))
+  }, [isOwner, preview, setShared])
+
+  // ------------------------------------------------------------ 筆談
+  const [talkShown, setTalkShown] = useState<{ name: string; text: string; until: number } | null>(null)
+  const [cooldownUntil, setCooldownUntil] = useState(0)
+  const [now, setNow] = useState(() => Date.now())
+  const lastFrom = useRef(new Map<string, number>())
+
+  const show = useCallback((name: string, text: string) => {
+    setTalkShown({ name, text, until: Date.now() + LIGHT_BOX.face.talk.seconds * 1000 })
+  }, [])
+
+  const emitTalk = useInstanceEvent<{ text: string }>(`silence-kanban-v2:talk:${id}`, ({ payload, senderId }) => {
+    const t = Date.now()
+    const prev = lastFrom.current.get(senderId) ?? 0
+    if (t - prev < (TALK.cooldownSec - 1) * 1000) return
+    lastFrom.current.set(senderId, t)
+    const text = cleanTalk(String(payload?.text ?? ''), TALK.maxChars)
+    if (!text) return
+    const name = remoteUsers.find((u) => u.id === senderId)?.displayName ?? 'だれか'
+    show(name, text)
+    let vol: number | null = null
+    try {
+      const me = posOf(getLocalMovement())
+      if (me) vol = talkVolume(Math.hypot(me.x - center.current.x, me.z - center.current.z), radius, TALK.hearExtra)
+    } catch {
+      vol = null
+    }
+    if (vol != null) speak(text, vol)
+  })
+
+  const sendTalk = useCallback(
+    (value: string) => {
+      if (preview || Date.now() < cooldownUntil) return
+      const text = cleanTalk(value, TALK.maxChars)
+      if (!text) return
+      emitTalk({ text })
+      setCooldownUntil(Date.now() + TALK.cooldownSec * 1000)
+      show(localUser?.displayName ?? 'あなた', text)
+      speak(text, 1)
+    },
+    [preview, cooldownUntil, emitTalk, show, localUser],
+  )
+
+  // 筆談の表示と待ち時間の数字を 1 秒ごとに進める
+  const ticking = (talkShown && talkShown.until > now) || cooldownUntil > now
+  useEffect(() => {
+    if (!ticking) return
+    const t = window.setInterval(() => setNow(Date.now()), 500)
+    return () => window.clearInterval(t)
+  }, [ticking])
+  const talkVisible = talkShown && talkShown.until > now ? talkShown : null
+  const coolLeft = Math.max(0, Math.ceil((cooldownUntil - now) / 1000))
+
+  if (import.meta.env.DEV) {
+    ;(window as unknown as { __skOps?: object }).__skOps = { setMode, changeRadius, toggleLock, sendTalk, show }
+  }
+
+  // ------------------------------------------------------------ 面の絵
+  const face = useMemo(() => new LightBoxFace(), [])
+  const print = useMemo(() => new SmallFace(CONSOLE.size[0], CONSOLE.size[1], 1000), [])
+  const display = useMemo(() => new SmallFace(CONSOLE.row2.display.size[0], CONSOLE.row2.display.size[1]), [])
+  const talkFace = useMemo(() => new SmallFace(CONSOLE.row2.talk.size[0], CONSOLE.row2.talk.size[1]), [])
+  const lockFace = useMemo(() => new SmallFace(CONSOLE.lock.size, CONSOLE.lock.size), [])
+  useEffect(
+    () => () => {
+      face.dispose()
+      print.dispose()
+      display.dispose()
+      talkFace.dispose()
+      lockFace.dispose()
+    },
+    [face, print, display, talkFace, lockFace],
+  )
+
+  const lit = localInside === true && mode !== 'off'
+  useEffect(() => {
+    face.draw({ mode, inside: preview ? null : localInside, talk: talkVisible }, atlas)
+  }, [face, mode, localInside, talkVisible, atlas, fontReady, preview])
+  useEffect(() => {
+    const mk = CONSOLE.modeKeys
+    drawConsolePrint(
+      print,
+      MODES.map((m, i) => ({ u: mk.u[i]!, v: mk.label.v, text: WORDS.modes[m].key, color: m === mode ? COLORS[m] : COLORS.print })),
+      mk.label.height,
+      lit ? col : '#2c343e',
+    )
+  }, [print, mode, lit, col, fontReady])
+  useEffect(() => {
+    display.draw({ bg: '#061015', fg: mode === 'off' ? '#9aa3ad' : col, text: `${radius.toFixed(1)} m`, size: 0.05, border: mode === 'off' ? '#3a434e' : col })
+  }, [display, radius, col, mode, fontReady])
+  useEffect(() => {
+    const cool = coolLeft > 0
+    talkFace.draw({
+      bg: cool ? '#3a434e' : '#e9edf2',
+      fg: cool ? '#c9d2da' : '#11161c',
+      text: cool ? fill(WORDS.talk.cooldown, { s: coolLeft }) : WORDS.talk.key,
+      size: 0.034,
+      icon: 'talk',
+      atlas,
+    })
+  }, [talkFace, coolLeft, atlas, fontReady])
+  useEffect(() => {
+    lockFace.draw({ bg: locked ? '#c0392b' : '#3a434e', fg: '#ffffff', text: '鍵', size: 0.022 })
+  }, [lockFace, locked, fontReady])
+
+  // ------------------------------------------------------------ 範囲の見た目
+  const wallMat = useMemo(() => makeWallMaterial(), [])
+  const domeOut = useMemo(() => makeDomeMaterial(FrontSide), [])
+  const domeIn = useMemo(() => makeDomeMaterial(BackSide), [])
+  const ringRef = useRef<Mesh>(null)
+  const edgeRef = useRef<Mesh>(null)
+  useFrame((state) => {
+    const t = state.clock.elapsedTime
+    const c = new Color(col)
+    wallMat.uniforms.uColor!.value.copy(c)
+    domeOut.uniforms.uColor!.value.copy(c)
+    domeIn.uniforms.uColor!.value.copy(c)
+    wallMat.uniforms.uOpacity!.value = lit ? 0.75 : 0.4
+    domeOut.uniforms.uOpacity!.value = lit ? 0.18 : 0.3
+    domeIn.uniforms.uOpacity!.value = lit ? 0.22 : 0.0
+    const ring = ringRef.current?.material as MeshBasicMaterial | undefined
+    if (ring) ring.opacity = lit ? 0.9 : 0.55
+    const edge = edgeRef.current?.material as MeshBasicMaterial | undefined
+    // 自分の端末が誰かを止めている間は、台座の縁がゆっくり脈打つ
+    if (edge) edge.opacity = mutingNow > 0 ? 0.7 + Math.sin(t * 4) * 0.3 : lit ? 1 : 0.6
+  })
+
+  // ------------------------------------------------------------ 形
+  const tilt = -(90 - CONSOLE.tiltDeg) * DEG
+  const mk = CONSOLE.modeKeys
+  const r2 = CONSOLE.row2
+  const keyZ = CONSOLE.size[2] / 2
+  const [bw, bh, bd] = LIGHT_BOX.size as [number, number, number]
+  const sideCol = mode === 'off' ? '#4b545e' : col
+  const iconGeos = useMemo(() => Object.fromEntries(MODES.map((m) => [m, iconGeometry(m, mk.icon)])) as Record<Mode, PlaneGeometry>, [mk.icon])
+  const lockedText = WORDS.lock.locked
+  const inv = 1 / scale
 
   return (
     <group ref={rootRef} position={position} scale={scale}>
-      {/* 範囲球（中心=看板の足元・水平距離で判定している目安） */}
-      {shared.mode !== 'off' && (
-        <group position={[0, 0.05, 0]}>
-          <mesh ref={sphereRef} position={[0, 0, 0]} scale={[shared.radius, shared.radius, shared.radius]}>
-            <sphereGeometry args={[1, 32, 24]} />
-            <meshBasicMaterial color={activeColor} transparent opacity={0.1} depthWrite={false} side={2} />
+      {/* 範囲（看板の大きさを変えても範囲は m のまま） */}
+      {mode !== 'off' && (
+        <group scale={inv}>
+          <mesh ref={ringRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.012, 0]}>
+            <ringGeometry args={[Math.max(0.01, radius - ZONE.ringWidth), radius, 96]} />
+            <meshBasicMaterial color={col} transparent opacity={0.55} depthWrite={false} side={DoubleSide} toneMapped={false} />
           </mesh>
-          <mesh ref={ringRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.02, 0]} scale={[shared.radius, shared.radius, 1]}>
-            <ringGeometry args={[0.97, 1.0, 64]} />
-            <meshBasicMaterial color={activeColor} transparent opacity={0.55} depthWrite={false} side={2} />
+          <mesh position={[0, ZONE.wallHeight / 2, 0]} material={wallMat}>
+            <cylinderGeometry args={[radius, radius, ZONE.wallHeight, 96, 1, true]} />
+          </mesh>
+          <mesh scale={radius} material={domeOut}>
+            <sphereGeometry args={[1, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2]} />
+          </mesh>
+          <mesh scale={radius} material={domeIn}>
+            <sphereGeometry args={[1, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2]} />
           </mesh>
         </group>
       )}
 
-      {/* 脚 x2 */}
-      {[-0.45, 0.45].map((x) => (
-        <mesh key={x} position={[x, 0.55, -0.08]} castShadow>
-          <cylinderGeometry args={[0.045, 0.055, 1.1, 12]} />
-          <meshStandardMaterial color="#3a4350" metalness={0.6} roughness={0.5} />
+      {/* 台座 */}
+      <mesh position={[0, BASE.height / 2, 0]} castShadow receiveShadow>
+        <cylinderGeometry args={[BASE.radius, BASE.radius * 1.04, BASE.height, 48]} />
+        <meshStandardMaterial color={COLORS.body} metalness={0.5} roughness={0.5} />
+      </mesh>
+      <mesh ref={edgeRef} position={[0, BASE.edgeLight.y, 0]} rotation={[Math.PI / 2, 0, 0]}>
+        <torusGeometry args={[BASE.edgeLight.radius * 1.02, BASE.edgeLight.tube, 10, 64]} />
+        <meshBasicMaterial color={sideCol} transparent opacity={0.6} toneMapped={false} />
+      </mesh>
+
+      {/* 支柱 */}
+      <mesh position={[0, (POLE.y0 + POLE.y1) / 2, POLE.z]} castShadow>
+        <cylinderGeometry args={[POLE.radius, POLE.radius, POLE.y1 - POLE.y0, 20]} />
+        <meshStandardMaterial color={COLORS.bodyLight} metalness={0.6} roughness={0.45} />
+      </mesh>
+
+      {/* 表示灯 */}
+      <group position={LIGHT_BOX.center as [number, number, number]}>
+        <mesh position={[0, -bh / 2 - (LIGHT_BOX.bracket.y1 - LIGHT_BOX.bracket.y0) / 2 + 0.005, 0]}>
+          <boxGeometry args={LIGHT_BOX.bracket.size as [number, number, number]} />
+          <meshStandardMaterial color={COLORS.bodyLight} metalness={0.6} roughness={0.45} />
         </mesh>
-      ))}
-      {/* 土台 */}
-      <mesh position={[0, 0.04, -0.08]} receiveShadow>
-        <boxGeometry args={[1.3, 0.08, 0.5]} />
-        <meshStandardMaterial color="#2a313b" metalness={0.4} roughness={0.6} />
-      </mesh>
-
-      {/* 看板ボード（縦看板） */}
-      <mesh position={[0, 1.35, -0.08]} castShadow>
-        <boxGeometry args={[1.3, 1.7, 0.08]} />
-        <meshStandardMaterial color="#f2ede1" roughness={0.85} />
-      </mesh>
-      {/* ボード縁 */}
-      <mesh position={[0, 1.35, -0.085]}>
-        <boxGeometry args={[1.38, 1.78, 0.04]} />
-        <meshStandardMaterial color="#232b34" roughness={0.6} />
-      </mesh>
-      <mesh position={[0, 1.35, -0.055]}>
-        <boxGeometry args={[1.3, 1.7, 0.02]} />
-        <meshStandardMaterial color="#f2ede1" roughness={0.85} />
-      </mesh>
-
-      {/* 状態ランプ（誰かミュート中は点滅） */}
-      <mesh ref={lampRef} position={[0, lampY, -0.08]}>
-        <sphereGeometry args={[0.07, 16, 16]} />
-        <meshStandardMaterial
-          color="#111"
-          emissive={activeColor}
-          emissiveIntensity={shared.mode === 'off' ? 0.4 : 2.2}
-        />
-      </mesh>
-      <pointLight position={[0, lampY + 0.15, 0.4]} color={activeColor} intensity={shared.mode === 'off' ? 0.4 : 2} distance={4} />
-
-      {/* モードボタン4連（扇風機ポチ風・大きい当たり判定付き） */}
-      {MODE_DEFS.map((m, i) => {
-        const active = shared.mode === m.key
-        const x = MODE_X[i] ?? 0
-        return (
-          <SafeInteractable
-            key={m.key}
-            id={`silence-kanban-mode-${m.key}`}
-            interactionText={m.text}
-            onInteract={() => setMode(m.key)}
-          >
-            <group position={[x, MODE_Y, 0.02]}>
-              {/* 台座（ボタンより一回り小さく・縁がはみ出して帯に見えないよう） */}
-              <mesh position={[0, 0, -0.045]}>
-                <cylinderGeometry args={[BTN_R - 0.012, BTN_R - 0.012, 0.03, 24]} />
-                <meshStandardMaterial color="#232b34" roughness={0.6} />
-              </mesh>
-              {/* ボタン本体＋ドット絵（ONで一緒に沈む） */}
-              <group position={[0, 0, active ? -0.015 : 0.015]}>
-                <mesh
-                  onClick={handleClickMode(m.key)}
-                  onPointerOver={handleOver}
-                  onPointerOut={handleOut}
-                  rotation={[Math.PI / 2, 0, 0]}
-                >
-                  <cylinderGeometry args={[BTN_R, BTN_R * 1.06, 0.07, 24]} />
-                  {/* 無発光フラット発色：ON=モード色 / OFF=濃スレート（白アイコンが常に読める） */}
-                  <meshBasicMaterial color={active ? m.color : '#39424d'} toneMapped={false} />
-                </mesh>
-                {/* ドット絵ピクトグラム（ボタン前面・発光なしでクッキリ） */}
-                <mesh position={[0, 0, 0.037]}>
-                  <planeGeometry args={[0.19, 0.19]} />
-                  <meshBasicMaterial map={icons[m.key]} transparent toneMapped={false} />
-                </mesh>
-              </group>
-              {/* ON中の白リング */}
-              {active && (
-                <mesh position={[0, 0, -0.028]} rotation={[0, 0, 0]}>
-                  <torusGeometry args={[BTN_R + 0.045, 0.012, 8, 32]} />
-                  <meshBasicMaterial color="#ffffff" transparent opacity={0.9} />
-                </mesh>
-              )}
-              {/* 大きめ不可視ヒット領域（隣ボタンと被らない幅に） */}
-              <mesh onClick={handleClickMode(m.key)} onPointerOver={handleOver} onPointerOut={handleOut}>
-                <boxGeometry args={[0.22, 0.28, 0.2]} />
-                <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
-              </mesh>
-            </group>
-          </SafeInteractable>
-        )
-      })}
-
-      {/* 範囲 + / -（操作盤・下段） */}
-      <SafeInteractable
-        id="silence-kanban-radius-minus"
-        interactionText={`範囲を狭める（現在 ${shared.radius.toFixed(1)}m）`}
-        onInteract={() => changeRadius(-RADIUS_STEP)}
-      >
-        <group position={[-0.32, 0.92, 0.02]}>
-          <mesh position={[0, 0, 0]} onClick={handleClickRadius(-RADIUS_STEP)} onPointerOver={handleOver} onPointerOut={handleOut}>
-            <boxGeometry args={[0.22, 0.22, 0.06]} />
-            <meshStandardMaterial color="#31404f" roughness={0.5} />
+        <mesh castShadow>
+          <boxGeometry args={[bw - 0.012, bh - 0.012, bd]} />
+          <meshStandardMaterial color={COLORS.panel} roughness={0.6} />
+        </mesh>
+        {/* 側面（厚み）も光る */}
+        {[-1, 1].map((s) => (
+          <mesh key={`x${s}`} position={[(s * bw) / 2, 0, 0]}>
+            <boxGeometry args={[0.012, bh, bd]} />
+            <meshBasicMaterial color={sideCol} toneMapped={false} />
           </mesh>
-          <mesh position={[0, 0, 0.035]}>
-            <boxGeometry args={[0.12, 0.03, 0.02]} />
-            <meshBasicMaterial color="#ffffff" />
+        ))}
+        {[-1, 1].map((s) => (
+          <mesh key={`y${s}`} position={[0, (s * bh) / 2, 0]}>
+            <boxGeometry args={[bw, 0.012, bd]} />
+            <meshBasicMaterial color={sideCol} toneMapped={false} />
           </mesh>
-          <mesh onClick={handleClickRadius(-RADIUS_STEP)} onPointerOver={handleOver} onPointerOut={handleOut}>
-            <boxGeometry args={[0.34, 0.34, 0.2]} />
-            <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
-          </mesh>
-        </group>
-      </SafeInteractable>
-      <SafeInteractable
-        id="silence-kanban-radius-plus"
-        interactionText={`範囲を広げる（現在 ${shared.radius.toFixed(1)}m）`}
-        onInteract={() => changeRadius(RADIUS_STEP)}
-      >
-        <group position={[0.32, 0.92, 0.02]}>
-          <mesh position={[0, 0, 0]} onClick={handleClickRadius(RADIUS_STEP)} onPointerOver={handleOver} onPointerOut={handleOut}>
-            <boxGeometry args={[0.22, 0.22, 0.06]} />
-            <meshStandardMaterial color="#31404f" roughness={0.5} />
-          </mesh>
-          <mesh position={[0, 0, 0.035]}>
-            <boxGeometry args={[0.12, 0.03, 0.02]} />
-            <meshBasicMaterial color="#7fe7ff" />
-          </mesh>
-          <mesh position={[0, 0, 0.035]}>
-            <boxGeometry args={[0.03, 0.12, 0.02]} />
-            <meshBasicMaterial color="#7fe7ff" />
-          </mesh>
-          <mesh onClick={handleClickRadius(RADIUS_STEP)} onPointerOver={handleOver} onPointerOut={handleOut}>
-            <boxGeometry args={[0.34, 0.34, 0.2]} />
-            <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
-          </mesh>
-        </group>
-      </SafeInteractable>
-
-      {/* 範囲レベル表示（10連LED・数字なしでも分かる） */}
-      <group position={[0, 0.92, 0.0]}>
-        {Array.from({ length: 10 }, (_, i) => {
-          const lit = shared.radius >= i + 1
-          return (
-            <mesh key={i} position={[-0.135 + i * 0.03, -0.19, 0.0]}>
-              <boxGeometry args={[0.022, 0.05, 0.015]} />
-              <meshBasicMaterial color={lit ? activeColor : '#4a545f'} transparent opacity={lit ? 1 : 0.5} />
-            </mesh>
-          )
-        })}
+        ))}
+        <mesh position={[0, 0, bd / 2 + 0.001]}>
+          <planeGeometry args={[bw - 0.012, bh - 0.012]} />
+          <meshBasicMaterial map={face.tex} toneMapped={false} />
+        </mesh>
+        <mesh position={[0, 0, -bd / 2 - 0.001]} rotation={[0, Math.PI, 0]}>
+          <planeGeometry args={[bw - 0.012, bh - 0.012]} />
+          <meshBasicMaterial map={face.tex} toneMapped={false} />
+        </mesh>
       </group>
+
+      {/* 操作盤 */}
+      <mesh
+        position={[0, CONSOLE.arm.from[1]!, (CONSOLE.arm.from[2]! + CONSOLE.arm.to[2]!) / 2]}
+      >
+        <boxGeometry args={[CONSOLE.arm.size[0]!, CONSOLE.arm.size[1]!, CONSOLE.arm.to[2]! - CONSOLE.arm.from[2]!]} />
+        <meshStandardMaterial color={COLORS.bodyLight} metalness={0.6} roughness={0.45} />
+      </mesh>
+      <group position={CONSOLE.center as [number, number, number]} rotation={[tilt, 0, 0]}>
+        <mesh castShadow>
+          <boxGeometry args={CONSOLE.size as [number, number, number]} />
+          <meshStandardMaterial color={COLORS.body} roughness={0.55} />
+        </mesh>
+        <mesh position={[0, 0, keyZ + 0.001]}>
+          <planeGeometry args={[CONSOLE.size[0]!, CONSOLE.size[1]!]} />
+          <meshBasicMaterial map={print.tex} toneMapped={false} />
+        </mesh>
+
+        {MODES.map((m, i) => (
+          <Key
+            key={m}
+            id={`${id}:mode-${m}`}
+            u={mk.u[i]!}
+            v={mk.v}
+            w={mk.size}
+            h={mk.size}
+            z={keyZ}
+            pressed={mode === m}
+            color={mode === m ? COLORS[m] : '#3a434e'}
+            enabled={!preview}
+            hint={locked && !isOwner ? lockedText : WORDS.modes[m].hint}
+            onPress={() => setMode(m)}
+          >
+            <mesh geometry={iconGeos[m]} position={[0, 0, mk.depth + 0.0015]}>
+              <meshBasicMaterial map={atlasTex} color={mode === m ? '#0b0f13' : '#ffffff'} transparent toneMapped={false} depthWrite={false} />
+            </mesh>
+          </Key>
+        ))}
+
+        <Key
+          id={`${id}:radius-minus`}
+          u={r2.minus.u}
+          v={r2.v}
+          w={r2.minus.size}
+          h={r2.minus.size}
+          z={keyZ}
+          color="#3a434e"
+          enabled={!preview}
+          hint={locked && !isOwner ? lockedText : fill(WORDS.radius.minus, { r: radius.toFixed(1) })}
+          onPress={() => changeRadius(-1)}
+        >
+          <mesh position={[0, 0, mk.depth + 0.002]}>
+            <planeGeometry args={[0.045, 0.009]} />
+            <meshBasicMaterial color="#ffffff" toneMapped={false} />
+          </mesh>
+        </Key>
+        <Key
+          id={`${id}:radius-plus`}
+          u={r2.plus.u}
+          v={r2.v}
+          w={r2.plus.size}
+          h={r2.plus.size}
+          z={keyZ}
+          color="#3a434e"
+          enabled={!preview}
+          hint={locked && !isOwner ? lockedText : fill(WORDS.radius.plus, { r: radius.toFixed(1) })}
+          onPress={() => changeRadius(1)}
+        >
+          <mesh position={[0, 0, mk.depth + 0.002]}>
+            <planeGeometry args={[0.045, 0.009]} />
+            <meshBasicMaterial color="#ffffff" toneMapped={false} />
+          </mesh>
+          <mesh position={[0, 0, mk.depth + 0.002]}>
+            <planeGeometry args={[0.009, 0.045]} />
+            <meshBasicMaterial color="#ffffff" toneMapped={false} />
+          </mesh>
+        </Key>
+
+        {/* 範囲の数字 */}
+        <mesh position={[r2.display.u, r2.v, keyZ + 0.002]}>
+          <planeGeometry args={r2.display.size as [number, number]} />
+          <meshBasicMaterial map={display.tex} toneMapped={false} />
+        </mesh>
+
+        {/* 文字で話す（公式の TextInput が入力画面を出す） */}
+        <group position={[r2.talk.u, r2.v, keyZ]}>
+          <mesh position={[0, 0, mk.depth / 2]}>
+            <boxGeometry args={[r2.talk.size[0]!, r2.talk.size[1]!, mk.depth]} />
+            <meshStandardMaterial color="#cfd6dd" roughness={0.5} />
+          </mesh>
+          <mesh position={[0, 0, mk.depth + 0.001]}>
+            <planeGeometry args={r2.talk.size as [number, number]} />
+            <meshBasicMaterial map={talkFace.tex} transparent toneMapped={false} />
+          </mesh>
+          {!preview && (
+            <TextInput
+              id={`${id}:talk`}
+              placeholder={WORDS.talk.placeholder}
+              maxLength={TALK.maxChars}
+              interactionText={coolLeft > 0 ? fill(WORDS.talk.cooldown, { s: coolLeft }) : WORDS.talk.hint}
+              disabled={coolLeft > 0}
+              onSubmit={sendTalk}
+            >
+              <HitBox w={r2.talk.size[0]!} h={r2.talk.size[1]!} />
+            </TextInput>
+          )}
+        </group>
+
+        {/* 鍵（置いた人だけが掛けられる） */}
+        <group position={[CONSOLE.lock.u, CONSOLE.lock.v, keyZ]}>
+          <mesh position={[0, 0, 0.006]}>
+            <boxGeometry args={[CONSOLE.lock.size, CONSOLE.lock.size, 0.012]} />
+            <meshStandardMaterial color="#2c343e" />
+          </mesh>
+          <mesh position={[0, 0, 0.0125]}>
+            <planeGeometry args={[CONSOLE.lock.size, CONSOLE.lock.size]} />
+            <meshBasicMaterial map={lockFace.tex} transparent toneMapped={false} />
+          </mesh>
+          {!preview && (
+            <Interactable
+              id={`${id}:lock`}
+              interactionText={isOwner ? (locked ? '鍵を外す（だれでも操作できるようにする）' : '鍵を掛ける（置いた人だけ操作できるようにする）') : locked ? WORDS.lock.closed : WORDS.lock.open}
+              onInteract={toggleLock}
+            >
+              <HitBox w={0.07} h={0.07} />
+            </Interactable>
+          )}
+        </group>
+      </group>
+    </group>
+  )
+}
+
+/** 見えない当たり判定。盤の手前へ厚くとり、VR の手が浅くても深くても入る */
+function HitBox({ w, h }: { w: number; h: number }) {
+  return (
+    <mesh position={[0, 0, CONSOLE.hitDepth / 2]}>
+      <boxGeometry args={[w, h, CONSOLE.hitDepth]} />
+      <meshBasicMaterial transparent opacity={0} depthWrite={false} colorWrite={false} />
+    </mesh>
+  )
+}
+
+function Key({
+  id,
+  u,
+  v,
+  w,
+  h,
+  z,
+  pressed = false,
+  color,
+  enabled,
+  hint,
+  onPress,
+  children,
+}: {
+  id: string
+  u: number
+  v: number
+  w: number
+  h: number
+  z: number
+  pressed?: boolean
+  color: string
+  enabled: boolean
+  hint: string
+  onPress: () => void
+  children?: ReactNode
+}) {
+  const mk = CONSOLE.modeKeys
+  const lift = pressed ? mk.depth - mk.pressDepth : mk.depth
+  return (
+    <group position={[u, v, z]}>
+      <group position={[0, 0, lift - mk.depth]}>
+        <mesh position={[0, 0, mk.depth / 2]}>
+          <boxGeometry args={[w, h, mk.depth]} />
+          <meshStandardMaterial color={color} emissive={pressed ? color : '#000000'} emissiveIntensity={pressed ? 0.6 : 0} roughness={0.45} />
+        </mesh>
+        {children}
+      </group>
+      {pressed && (
+        <mesh position={[0, 0, 0.002]}>
+          <planeGeometry args={[w + 0.016, h + 0.016]} />
+          <meshBasicMaterial color="#ffffff" toneMapped={false} />
+        </mesh>
+      )}
+      {enabled && (
+        <Interactable id={id} interactionText={hint} onInteract={onPress}>
+          <HitBox w={w + 0.02} h={h + 0.02} />
+        </Interactable>
+      )}
     </group>
   )
 }

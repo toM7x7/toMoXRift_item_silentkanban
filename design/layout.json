@@ -1,0 +1,197 @@
+{
+  "_note": "沈黙の立て看板 v2 の寸法の正本（メートル）。原点＝台座の底の中心、+y が上、+z が正面（操作盤の向き）。scripts/draw-blueprint.py と src がここを読む。面の u/v は面の中心からの右/上。",
+  "base": {
+    "radius": 0.32,
+    "height": 0.05,
+    "edgeLight": {
+      "radius": 0.32,
+      "tube": 0.014,
+      "y": 0.035
+    }
+  },
+  "pole": {
+    "radius": 0.03,
+    "y0": 0.05,
+    "y1": 1.5,
+    "z": -0.02
+  },
+  "controlPanel": {
+    "center": [
+      0,
+      1.02,
+      0.16
+    ],
+    "size": [
+      0.76,
+      0.32,
+      0.05
+    ],
+    "tiltDeg": 60,
+    "arm": {
+      "from": [
+        0,
+        0.98,
+        -0.02
+      ],
+      "to": [
+        0,
+        0.98,
+        0.1
+      ],
+      "size": [
+        0.08,
+        0.06
+      ]
+    },
+    "hitDepth": 0.09,
+    "modeKeys": {
+      "size": 0.115,
+      "depth": 0.025,
+      "pressDepth": 0.012,
+      "v": 0.07,
+      "u": [
+        -0.29,
+        -0.145,
+        0.0,
+        0.145,
+        0.29
+      ],
+      "icon": 0.085,
+      "label": {
+        "v": -0.025,
+        "height": 0.026
+      }
+    },
+    "row2": {
+      "v": -0.1,
+      "minus": {
+        "u": -0.29,
+        "size": 0.09
+      },
+      "display": {
+        "u": -0.145,
+        "size": [
+          0.17,
+          0.07
+        ]
+      },
+      "plus": {
+        "u": 0.0,
+        "size": 0.09
+      },
+      "talk": {
+        "u": 0.2,
+        "size": [
+          0.24,
+          0.09
+        ]
+      }
+    },
+    "lock": {
+      "u": 0.335,
+      "v": 0.135,
+      "size": 0.045
+    }
+  },
+  "lightBox": {
+    "center": [
+      0,
+      1.82,
+      -0.02
+    ],
+    "size": [
+      1.0,
+      0.6,
+      0.12
+    ],
+    "sideGlow": true,
+    "bracket": {
+      "y0": 1.5,
+      "y1": 1.52,
+      "size": [
+        0.24,
+        0.03,
+        0.08
+      ]
+    },
+    "face": {
+      "pictogram": {
+        "u": -0.27,
+        "v": 0.06,
+        "size": 0.34
+      },
+      "header": {
+        "u": -0.05,
+        "v": 0.215,
+        "height": 0.04,
+        "text": "声ゾーン"
+      },
+      "name": {
+        "u": -0.05,
+        "v": 0.12,
+        "height": 0.09,
+        "width": 0.47
+      },
+      "sub": {
+        "u": -0.05,
+        "v": [
+          0.025,
+          -0.04
+        ],
+        "height": 0.048,
+        "maxChars": 9
+      },
+      "talk": {
+        "u": -0.05,
+        "v": [
+          0.04,
+          0.0,
+          -0.04
+        ],
+        "height": 0.032,
+        "maxChars": 13,
+        "seconds": 6
+      },
+      "strip": {
+        "v": -0.215,
+        "height": 0.09,
+        "width": 0.92,
+        "textHeight": 0.042,
+        "maxChars": 20
+      }
+    }
+  },
+  "zone": {
+    "ringWidth": 0.09,
+    "wallHeight": 0.08,
+    "radiusSteps": [
+      1.5,
+      2,
+      3,
+      4,
+      5,
+      6,
+      8,
+      10
+    ],
+    "defaultRadius": 4
+  },
+  "talk": {
+    "maxChars": 40,
+    "cooldownSec": 6,
+    "hearExtra": 3,
+    "rate": 1.15,
+    "queue": 1
+  },
+  "colors": {
+    "off": "#9aa3ad",
+    "a": "#ff8a2a",
+    "b": "#3fc8ff",
+    "ab": "#b07cff",
+    "c": "#ff4f5e",
+    "body": "#1f252d",
+    "bodyLight": "#2c343e",
+    "panel": "#11161c",
+    "print": "#e9edf2"
+  }
+}

@@ -1,81 +1,66 @@
 /**
- * 開発環境用エントリーポイント
- *
- * ローカル開発時（npm run dev）に使用されます。
- * 本番ビルド（npm run build）では使用されません。
- * ※ devでは音量オーバーライドはno-opのため、無音化自体は本番ワールドで確認すること。
+ * 開発ページ（npm run dev → http://127.0.0.1:5346/）。本番ビルド（src/item-entry.ts）には入らない。
+ *   ?cam=x,y,z,tx,ty,tz  カメラを固定（撮影用）。window.__cam = [...] で途中から変えられる
+ *   ?owner=me|other      置いた人を自分／ほかの人にする（鍵の確認用。指定なしは置いた人なし＝本番の <Item> と同じ）
+ *   ?two=1               看板を 2 台置く（まとめ役の確認用）
+ *   ?preview=1           置く前の下見の状態にする
+ * コンソールから: __skDebug.state()・__skOps.setMode('a')・__skOps.changeRadius(1)・__skOps.sendTalk('こんにちは')
+ * 開発ページには自分しかいないので、声の上書きは何もしない（実際に止まるかは本番で 2 人以上で確かめる）。
  */
-
-import { useEffect, useState } from 'react'
+import { useFrame } from '@react-three/fiber'
+import { RigidBody } from '@react-three/rapier'
+import { DevEnvironment, ItemProvider, PlacementStateProvider, XRiftProvider, type ItemPlacer } from '@xrift/world-components'
 import { createRoot } from 'react-dom/client'
-import { Canvas } from '@react-three/fiber'
-import { Physics } from '@react-three/rapier'
-import { OrbitControls } from '@react-three/drei'
-import { XRiftProvider } from '@xrift/world-components'
 import { Item } from './Item'
 
-const rootElement = document.getElementById('root')
-if (!rootElement) throw new Error('Root element not found')
+const params = new URLSearchParams(location.search)
+const cam = params.get('cam')?.split(',').map(Number)
+const owner = params.get('owner')
+const placer: ItemPlacer | null =
+  owner === 'me'
+    ? { id: 'dev-local', displayName: 'わたし', avatarUrl: null, isLocalUser: true }
+    : owner === 'other'
+      ? { id: 'dev-other', displayName: 'ほかの人', avatarUrl: null, isLocalUser: false }
+      : null
 
-/** ?clean=1 で操作ヒントを隠す（サムネイル撮影用） */
-const params = new URLSearchParams(window.location.search)
-const CLEAN = params.has('clean')
-
-function StateHud() {
-  const [state, setState] = useState('mode=b radius=4.0')
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const detail = (e as CustomEvent<{ mode: string; radius: number }>).detail
-      if (detail) setState(`mode=${detail.mode} radius=${detail.radius.toFixed(1)}m`)
-    }
-    window.addEventListener('silence-kanban:state', handler)
-    return () => window.removeEventListener('silence-kanban:state', handler)
-  }, [])
-  return <div>{state}（devではミュートはno-op）</div>
+function DevCameraPin({ initial }: { initial: number[] }) {
+  const w = window as unknown as { __cam?: number[] }
+  w.__cam ??= initial
+  useFrame((s) => {
+    const p = w.__cam ?? initial
+    s.camera.position.set(p[0]!, p[1]!, p[2]!)
+    s.camera.lookAt(p[3]!, p[4]!, p[5]!)
+    s.camera.updateMatrixWorld()
+    s.gl.render(s.scene, s.camera)
+  }, 1)
+  return null
 }
 
-createRoot(rootElement).render(
-  <div style={{ width: '100vw', height: '100vh', position: 'relative' }}>
-    {!CLEAN && (
-      <div
-        style={{
-          position: 'absolute',
-          top: 12,
-          left: 12,
-          zIndex: 1,
-          padding: '8px 12px',
-          borderRadius: 8,
-          background: 'rgba(0, 0, 0, 0.6)',
-          color: '#fff',
-          fontSize: 13,
-          lineHeight: 1.6,
-          pointerEvents: 'none',
-        }}
-      >
-        沈黙の立て看板（試作）
-        <br />
-        上段5ボタン: 切 / A(中の声→外NG・中同士OK) / B(中では外NG) / AB(完全遮断) / C(中は誰にも届かない)
-        <br />
-        下段: - / + で範囲1〜10m（0.5m刻み）
-        <br />
-        <StateHud />
-      </div>
-    )}
-    <Canvas shadows camera={{ position: [2.0, 1.7, 3.0], fov: 50 }}>
-      <XRiftProvider baseUrl="/">
-        <Physics>
-          <ambientLight intensity={0.5} />
-          <directionalLight position={[5, 5, 5]} intensity={1} castShadow />
-          <directionalLight position={[2, 3, 6]} intensity={0.8} />
-          <Item />
-          {/* 地面 */}
-          <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]}>
-            <planeGeometry args={[20, 20]} />
-            <meshStandardMaterial color="#888888" />
-          </mesh>
-          <OrbitControls target={[0, 1.3, 0]} />
-        </Physics>
-      </XRiftProvider>
-    </Canvas>
-  </div>,
+function Placed({ id, position }: { id: string; position: [number, number, number] }) {
+  return (
+    <ItemProvider id={id} placedBy={placer}>
+      <PlacementStateProvider mode={params.get('preview') ? 'preview' : 'placed'}>
+        <Item position={position} />
+      </PlacementStateProvider>
+    </ItemProvider>
+  )
+}
+
+createRoot(document.getElementById('root')!).render(
+  <XRiftProvider baseUrl="/">
+    <DevEnvironment spawnPosition={[0, 1.6, 3.2]}>
+      {cam && cam.length === 6 && <DevCameraPin initial={cam} />}
+      <color attach="background" args={['#1d2433']} />
+      <hemisphereLight args={['#dfe8ff', '#4a3a2a', 0.8]} />
+      <directionalLight position={[2, 4, 3]} intensity={1.6} castShadow />
+      <RigidBody type="fixed" colliders="cuboid">
+        <mesh position={[0, -0.05, 0]} receiveShadow>
+          <boxGeometry args={[30, 0.1, 30]} />
+          <meshStandardMaterial color="#6f7378" roughness={0.9} />
+        </mesh>
+      </RigidBody>
+      <Placed id="dev-sign-1" position={[0, 0, 0]} />
+      {params.get('two') && <Placed id="dev-sign-2" position={[9, 0, 0]} />}
+    </DevEnvironment>
+  </XRiftProvider>,
 )
